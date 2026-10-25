@@ -14,11 +14,12 @@
 
 ```bash
 curl -fsSLo s_toolz.sh https://raw.githubusercontent.com/genaRijoff/s-toolz/<COMMIT_SHA>/s_toolz.sh
+```
 sha256sum s_toolz.sh                 # сверить с хэшем нужной версии
 tmux new -s boot                     # без tmux обрыв SSH прервёт оставшиеся шаги
 sudo bash s_toolz.sh --dry-run       # показать действия, ничего не меняя
 sudo bash s_toolz.sh                 # логин, пароль sudo, порт и ключ спросит сам
-```
+
 
 Ссылку закрепляй на **commit SHA**, а не на `main`. Содержимое по SHA неизменно, а ветку можно переписать: кто контролирует аккаунт, тот получит root на каждом сервере, где скрипт запускают с `main`.
 
