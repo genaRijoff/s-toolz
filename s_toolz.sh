@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # s_toolz.sh (2tools) — Ubuntu 24.04 Secure Bootstrap
-# v1.2.3 "Public" — v1.2.2, подготовлен к публикации и запуску по ссылке.
+# v1.2.4 — v1.2.3 + исправление MOTD.
 #
 # Запуск — ТОЛЬКО из файла (curl | bash и sudo bash <(curl) не работают):
 #   curl -fsSLo s_toolz.sh https://raw.githubusercontent.com/genaRijoff/s-toolz/<commit-sha>/s_toolz.sh
 #   sudo bash s_toolz.sh
+#
+# Changelog v1.2.4:
+#   ! MOTD: штатные скрипты не отключались — `chmod -x` под umask 077 оставлял
+#     x у группы/остальных (-rw-r-xr-x), run-parts от root их запускал → chmod a-x
+#   ! MOTD: 50-landscape-sysinfo (симлинк) отключается через debconf landscape-common
 #
 # Changelog v1.2.3:
 #   ! Убраны личные дефолты логина/порта: спрашиваются при запуске, либо
@@ -46,7 +51,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.2.3"
+readonly SCRIPT_VERSION="1.2.4"
 
 # ── Дефолты ──────────────────────────────────────────────────────────────────
 # Без зашитых значений: публичный скрипт не должен выдавать логин/порт твоих серверов
@@ -1152,8 +1157,18 @@ setup_motd() {
         ok "[dry-run] would install MOTD"
         return 0
     fi
-    # Отключаем все дефолтные MOTD-скрипты, НЕ трогая наш 01-minimal
-    find /etc/update-motd.d -maxdepth 1 -type f ! -name '01-minimal' -exec chmod -x {} + 2>/dev/null || true
+    # Отключаем все дефолтные MOTD-скрипты, НЕ трогая наш 01-minimal.
+    # Именно a-x: `chmod -x` под umask 077 снимает x только у владельца
+    # (-rw-r-xr-x), а run-parts от root запускает файл при любом x-бите.
+    find /etc/update-motd.d -maxdepth 1 -type f ! -name '01-minimal' -exec chmod a-x {} + 2>/dev/null || true
+
+    # 50-landscape-sysinfo — симлинк, его создаёт postinst landscape-common
+    # (find -type f его не видит). Отключаем штатно через debconf: переживает апгрейды.
+    if [[ "$(dpkg-query -W -f='${Status}' landscape-common 2>/dev/null || true)" == *"ok installed"* ]]; then
+        echo 'landscape-common landscape-common/sysinfo select Do not display sysinfo on login' | debconf-set-selections
+        (umask 022; dpkg-reconfigure -f noninteractive landscape-common) >>"$APT_LOG" 2>&1 \
+            || warn "landscape-common reconfigure failed (see $APT_LOG)"
+    fi
 
     if [[ -f /etc/default/motd-news ]]; then
         sed -i 's/^ENABLED=1/ENABLED=0/' /etc/default/motd-news
