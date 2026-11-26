@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 # s_toolz.sh (2tools) — Ubuntu 24.04 Secure Bootstrap
-# v1.2.4 — v1.2.3 + исправление MOTD.
+# v1.2.6 — v1.2.5 + чистый summary в режимах без SSH-ввода.
 #
 # Запуск — ТОЛЬКО из файла (curl | bash и sudo bash <(curl) не работают):
 #   curl -fsSLo s_toolz.sh https://raw.githubusercontent.com/genaRijoff/s-toolz/<commit-sha>/s_toolz.sh
 #   sudo bash s_toolz.sh
+#
+# Changelog v1.2.6:
+#   ! summary: в режимах без SSH-ввода (--netfix-only, --unattended-only,
+#     --hardening-only) печатались пустые User/Port/IP/Key, строка
+#     "Connect: ssh -p @<ip>" и нерелевантный sshd exposure
+#
+# Changelog v1.2.5:
+#   + netfix: находит и правит off-link IPv6-шлюз в netplan — причину
+#     таймаута systemd-networkd-wait-online.service (120 с на каждой
+#     загрузке) на VPS, где шаблон хостера задаёт шлюз вне префикса
+#     интерфейса без on-link: true
+#   + Флаги: --netfix-only, --netfix-apply, --no-netfix; --check --netfix-only
+#     работает как чистая диагностика, ничего не меняя
+#   = остальное поведение идентично v1.2.4
 #
 # Changelog v1.2.4:
 #   ! MOTD: штатные скрипты не отключались — `chmod -x` под umask 077 оставлял
@@ -51,7 +65,7 @@
 
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.2.4"
+readonly SCRIPT_VERSION="1.2.6"
 
 # ── Дефолты ──────────────────────────────────────────────────────────────────
 # Без зашитых значений: публичный скрипт не должен выдавать логин/порт твоих серверов
@@ -69,12 +83,14 @@ OPEN_80_443=1
 WANT_MOTD=1
 REBOOT_PROMPT=1
 WARN_TMUX=1
+NETFIX=1
+NETFIX_APPLY=0
 JSON_OUT=0
 CLI_USER=""
 CLI_PORT=""
 CLI_KEY=""
 CLI_KEY_FILE=""
-RUN_MODE="full"          # full | ssh-only | hardening-only | unattended-only
+RUN_MODE="full"          # full | ssh-only | hardening-only | unattended-only | netfix-only
 
 # ── Пути ─────────────────────────────────────────────────────────────────────
 readonly SSHD_DROPIN="/etc/ssh/sshd_config.d/00-secure.conf"
@@ -102,6 +118,7 @@ readonly APT_OPTS=(-y -q
 # ── Состояние ────────────────────────────────────────────────────────────────
 SSH_CHANGED=0
 UFW_CHANGED=0
+NETFIX_STATUS="skipped"
 WORKDIR=""
 SERVER_IP=""
 KEY_FP=""
@@ -165,6 +182,7 @@ Modes:
   --ssh-only           Only SSH config + restart + confirm (no apt/ufw/f2b)
   --hardening-only     Only sysctl + fail2ban + motd + unattended + timeout
   --unattended-only    Only unattended-upgrades config
+  --netfix-only        Only the netplan off-link IPv6 gateway fix
 
 Options:
   --user NAME          Username (prompted if omitted; env BOOTSTRAP_USER)
@@ -176,6 +194,8 @@ Options:
   --no-ufw-80-443      Do not open 80/443 in UFW
   --no-reboot-prompt   Do not ask to reboot at the end
   --no-tmux-warning    Suppress tmux/screen warning
+  --no-netfix          Skip the netplan off-link IPv6 gateway check
+  --netfix-apply       Apply the netfix now (restarts systemd-networkd)
   --json               Print machine-readable JSON summary at the end
   --yes                Assume yes for confirmations (password/key still required)
   --version            Print version
@@ -209,6 +229,9 @@ parse_args() {
             --ssh-only)     RUN_MODE="ssh-only"; shift ;;
             --hardening-only) RUN_MODE="hardening-only"; shift ;;
             --unattended-only) RUN_MODE="unattended-only"; shift ;;
+            --netfix-only)  RUN_MODE="netfix-only"; shift ;;
+            --no-netfix)    NETFIX=0; shift ;;
+            --netfix-apply) NETFIX_APPLY=1; shift ;;
             --yes|-y)       ASSUME_YES=1; shift ;;
             --restore)      RESTORE_DIR="${2:?}"; shift 2 ;;
             --version)      echo "$SCRIPT_VERSION"; exit 0 ;;
@@ -1283,6 +1306,157 @@ EOF
     ok "Session timeout: 15 min (затрагивает и панели tmux)"
 }
 
+# ── netfix: off-link IPv6-шлюз в netplan ─────────────────────────────────────
+# Симптом: systemd-networkd-wait-online.service висит 120 с на каждой загрузке,
+# `networkctl` показывает линк как "routable (configuring)", а
+# `ip -6 route show default` пуст.
+# Причина: шаблон провижининга хостера задаёт IPv6-шлюз вне префикса интерфейса
+# (напр. адрес 2a06:a880:4:7896::1/64, шлюз 2a06:a880:4::1) без on-link: true.
+# networkd не может разрешить next-hop, маршрут навсегда остаётся в состоянии
+# "requesting" (без ошибки в логе), линк не доходит до "configured", и
+# wait-online упирается в свой таймаут.
+# Лечение: on-link: true у этого маршрута → GatewayOnLink=true у networkd.
+# Применяется при следующей загрузке: горячее применение (netplan apply,
+# networkctl reload/reconfigure) флаг до рантайма не доносит — нужен холодный
+# парсинг или полный systemctl restart systemd-networkd (--netfix-apply).
+
+# Печатает "iface gateway" для каждого IPv6 default route без GatewayOnLink,
+# который при этом фактически не установлен в ядре.
+netfix_scan() {
+    local f iface
+    command -v ip >/dev/null 2>&1 || return 0
+    for f in /run/systemd/network/*.network /etc/systemd/network/*.network; do
+        [[ -f "$f" ]] || continue
+        iface="$(awk -F'=' '/^[[:space:]]*Name=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$f")"
+        [[ -n "$iface" ]] || continue
+        [[ -e "/sys/class/net/$iface" ]] || continue
+        # Маршрут уже в ядре — чинить нечего
+        [[ -n "$(ip -6 route show default dev "$iface" 2>/dev/null)" ]] && continue
+        awk -v ifc="$iface" '
+            function flush() {
+                if (sect == "[Route]" && dst == "::/0" && gw != "" && !onlink) print ifc, gw
+                dst=""; gw=""; onlink=0
+            }
+            /^[[:space:]]*\[/              { flush(); sect=$1; next }
+            /^[[:space:]]*Destination=/    { dst=substr($0, index($0, "=") + 1) }
+            /^[[:space:]]*Gateway=/        { gw=substr($0, index($0, "=") + 1) }
+            /^[[:space:]]*GatewayOnLink=/  { v=tolower(substr($0, index($0, "=") + 1))
+                                             onlink=(v == "true" || v == "yes" || v == "1" || v == "on") }
+            END { flush() }
+        ' "$f"
+    done
+}
+
+# Добавляет "on-link: true" к строке "via: <gw>" во всех /etc/netplan/*.yaml.
+# Отступ берётся из самой строки via, порядок ключей не меняется.
+# 0 — строка найдена хотя бы в одном файле, 1 — не найдена.
+netfix_patch_yaml() {
+    local gw="$1" f mode tmp found=1
+    tmp="$(mktemp "$WORKDIR/netfix.XXXXXX")"
+    for f in /etc/netplan/*.yaml /etc/netplan/*.yml; do
+        [[ -f "$f" ]] || continue
+        grep -qsE "^[[:space:]]*via:[[:space:]]*\"?${gw}\"?[[:space:]]*$" -- "$f" || continue
+        found=0
+        mode="$(stat -c '%a' -- "$f" 2>/dev/null || echo 600)"
+        awk -v gw="$gw" '
+            function is_via(l) { return l ~ ("^[[:space:]]*via:[[:space:]]*\"?" gw "\"?[[:space:]]*$") }
+            { lines[NR] = $0 }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    print lines[i]
+                    if (is_via(lines[i]) && lines[i+1] !~ /^[[:space:]]*on-link:/) {
+                        match(lines[i], /^[[:space:]]*/)
+                        print substr(lines[i], 1, RLENGTH) "on-link: true"
+                    }
+                }
+            }' "$f" >"$tmp"
+        if cmp -s "$tmp" "$f"; then
+            ok "$(basename -- "$f"): on-link: true уже есть"
+        else
+            write_file "$f" "$mode" <"$tmp"
+            ok "$(basename -- "$f"): добавлен on-link: true для $gw"
+        fi
+    done
+    rm -f -- "$tmp"
+    return $found
+}
+
+setup_netfix() {
+    step "netplan: off-link IPv6 gateway"
+    NETFIX_STATUS="not-needed"
+
+    if ! command -v netplan >/dev/null 2>&1; then
+        ok "netplan не установлен — проверять нечего"
+        return 0
+    fi
+
+    local -a broken=()
+    mapfile -t broken < <(netfix_scan | sort -u)
+    if (( ${#broken[@]} == 0 )); then
+        ok "IPv6 default route в порядке или не задан — фикс не нужен"
+        return 0
+    fi
+
+    local entry iface gw patched=0
+    for entry in "${broken[@]}"; do
+        iface="${entry%% *}"
+        gw="${entry##* }"
+        warn "$iface: IPv6 default via $gw без on-link → wait-online ждёт 120 с на каждой загрузке"
+        if (( DRY_RUN || CHECK_ONLY )); then
+            ok "[check] добавил бы 'on-link: true' для $gw в /etc/netplan/*.yaml"
+            NETFIX_STATUS="needed"
+            continue
+        fi
+        if netfix_patch_yaml "$gw"; then
+            patched=1
+        else
+            warn "$iface: строка 'via: $gw' не найдена в /etc/netplan — нужна ручная правка"
+            NETFIX_STATUS="manual"
+        fi
+    done
+
+    (( patched )) || return 0
+
+    local gen_out gen_rc=0
+    gen_out="$(netplan generate 2>&1)" || gen_rc=$?
+    if (( gen_rc != 0 )); then
+        err "netplan generate упал ($gen_rc) — откатываю файлы netplan"
+        local f
+        for f in /etc/netplan/*.yaml /etc/netplan/*.yml; do
+            [[ -f "$f" ]] && restore_file "$f"
+        done
+        netplan generate >/dev/null 2>&1 || true
+        [[ -n "$gen_out" ]] && printf '%s\n' "$gen_out" >&2
+        NETFIX_STATUS="failed"
+        return 0
+    fi
+
+    if grep -rqs '^GatewayOnLink=true' /run/systemd/network/; then
+        NETFIX_STATUS="fixed-on-boot"
+        ok "on-link добавлен; вступит в силу на следующей загрузке"
+        log_audit "netfix: on-link added for off-link IPv6 gateway"
+    else
+        warn "netplan не отрендерил GatewayOnLink — проверь /etc/netplan вручную"
+        NETFIX_STATUS="failed"
+        return 0
+    fi
+
+    if (( NETFIX_APPLY )); then
+        warn "Перезапуск systemd-networkd: адреса снимаются и ставятся заново (SSH по IPv4 переживает)"
+        if systemctl restart systemd-networkd; then
+            sleep 3
+            if [[ -n "$(ip -6 route show default 2>/dev/null)" ]]; then
+                NETFIX_STATUS="fixed"
+                ok "IPv6 default route поднят: $(ip -6 route show default | head -1)"
+            else
+                warn "IPv6 default route всё ещё отсутствует — повторится на следующей загрузке"
+            fi
+        else
+            warn "systemctl restart systemd-networkd не удался — фикс применится на следующей загрузке"
+        fi
+    fi
+}
+
 # ── summary ──────────────────────────────────────────────────────────────────
 # Экранирование для JSON-строки (управляющие символы в ключе отсекает validate_pubkey)
 json_esc() {
@@ -1303,8 +1477,20 @@ summary() {
     fi
     restore_cmd="sudo bash $self --restore $BACKUP_DIR"
 
+    # Блок идентичности и Connect/exposure — только для режимов со SSH-вводом
+    local ident="" connect_line=""
+    if [[ -n "$USERNAME" ]]; then
+        ident="User    : $USERNAME
+Port    : $SSH_PORT
+IP      : ${SERVER_IP:-?}
+Key     : $KEY_FP
+"
+        connect_line="Connect:  ssh -p $SSH_PORT $USERNAME@${SERVER_IP:-<ip>}
+"
+    fi
+
     local ssh_exposure=""
-    if command -v systemd-analyze >/dev/null 2>&1; then
+    if [[ -n "$USERNAME" ]] && command -v systemd-analyze >/dev/null 2>&1; then
         ssh_exposure="$(systemd-analyze security ssh.service 2>/dev/null | awk '/Overall exposure level/{print $NF}' || true)"
     fi
 
@@ -1314,16 +1500,12 @@ summary() {
 ==============================
 $title (v$SCRIPT_VERSION)
 ==============================
-User    : $USERNAME
-Port    : $SSH_PORT
-IP      : ${SERVER_IP:-?}
-Key     : $KEY_FP
-Backups : $BACKUP_DIR
+${ident}Backups : $BACKUP_DIR
 APT log : $APT_LOG
 Main log: $MAIN_LOG
+Netfix  : $NETFIX_STATUS
 ==============================
-Connect:  ssh -p $SSH_PORT $USERNAME@${SERVER_IP:-<ip>}
-Restore:  $restore_cmd
+${connect_line}Restore:  $restore_cmd
 EOF
         [[ -n "$ssh_exposure" ]] && echo "sshd exposure: $ssh_exposure" >&2
         printf '{\n'
@@ -1335,6 +1517,7 @@ EOF
         printf '  "backup_dir": "%s",\n' "$BACKUP_DIR"
         printf '  "apt_log": "%s",\n' "$APT_LOG"
         printf '  "main_log": "%s",\n' "$MAIN_LOG"
+        printf '  "netfix": "%s",\n' "$NETFIX_STATUS"
         printf '  "ssh_exposure": "%s",\n' "$ssh_exposure"
         printf '  "reboot_required": %s\n' "$([[ "$reboot_required" == yes ]] && echo true || echo false)"
         printf '}\n'
@@ -1343,15 +1526,13 @@ EOF
         echo "=============================="
         echo "$title (v$SCRIPT_VERSION)"
         echo "=============================="
-        echo "User    : $USERNAME"
-        echo "Port    : $SSH_PORT"
-        echo "IP      : ${SERVER_IP:-?}"
-        echo "Key     : $KEY_FP"
+        printf '%s' "$ident"
         echo "Backups : $BACKUP_DIR"
         echo "APT log : $APT_LOG"
         echo "Main log: $MAIN_LOG"
+        echo "Netfix  : $NETFIX_STATUS"
         echo
-        echo "Connect:  ssh -p $SSH_PORT $USERNAME@${SERVER_IP:-<ip>}"
+        [[ -n "$connect_line" ]] && printf '%s' "$connect_line"
         echo "Restore:  $restore_cmd"
         echo "=============================="
         [[ -n "$ssh_exposure" ]] && echo "sshd exposure: $ssh_exposure"
@@ -1392,6 +1573,10 @@ main() {
     # Check-only для режимов без user/port/key — до case, чтобы не требовать ввода
     if (( CHECK_ONLY )); then
         case "$RUN_MODE" in
+            netfix-only)
+                setup_netfix
+                exit 0
+                ;;
             hardening-only|unattended-only)
                 ok "Check-only: $RUN_MODE (no inputs required)"
                 exit 0
@@ -1401,6 +1586,11 @@ main() {
 
     # Частичные режимы
     case "$RUN_MODE" in
+        netfix-only)
+            setup_netfix
+            summary
+            return 0
+            ;;
         unattended-only)
             setup_unattended
             summary
@@ -1430,6 +1620,9 @@ main() {
     esac
 
     # Полный прогон
+    if (( NETFIX )); then
+        setup_netfix
+    fi
     ask_inputs
     system_update
     setup_user
