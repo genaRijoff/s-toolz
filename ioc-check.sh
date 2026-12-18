@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ioc-check.sh v0.0.1 — read-only аудит VPS по IOC инцидента AdminVPS (15–16.12.2026).
+# ioc-check.sh v0.0.2 — read-only аудит VPS по IOC инцидента AdminVPS (15–16.12.2026).
 # Ничего не меняет в системе. Только чтение.
 #   Локально:   sudo bash ioc-check.sh
 #   Удалённо:   ssh root@HOST 'bash -s' < ioc-check.sh > "ioc_HOST_$(date +%F_%H%M).log" 2>&1
@@ -18,6 +18,7 @@ hdr()  { printf '\n%s== %s ==%s\n' "$C" "$*" "$N"; }
 bad()  { printf '%s[!] %s%s\n' "$R" "$*" "$N"; FOUND=1; }
 warn() { printf '%s[?] %s%s\n' "$Y" "$*" "$N"; }
 ok()   { printf '%s[ok] %s%s\n' "$G" "$*" "$N"; }
+step() { printf '%s  … %s%s\n' "$Y" "$*" "$N" >&2; }  # прогресс в stderr
 have() { command -v "$1" >/dev/null 2>&1; }
 
 [[ $EUID -eq 0 ]] || { echo "Нужен root: sudo bash $0" >&2; exit 2; }
@@ -31,8 +32,9 @@ hdr "0. Покрытие логов (если логи начинаются по
 for f in /var/log/auth.log* /var/log/secure*; do
   [[ -f $f ]] && printf '  %-28s %s\n' "$f" "$(zcat -f "$f" 2>/dev/null | head -n1 | cut -c1-32)"
 done
-have journalctl && printf '  journal: с %s\n' \
-  "$(journalctl -q --no-pager -o short-iso 2>/dev/null | head -n1 | cut -d' ' -f1)"
+have journalctl && printf '  journal: с %s, размер: %s\n' \
+  "$(journalctl -q --no-pager -o short-iso 2>/dev/null | head -n1 | cut -d' ' -f1)" \
+  "$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -n1)"
 for f in /var/log/wtmp /var/log/btmp; do
   [[ -f $f && ! -s $f ]] && warn "$f пустой — возможна зачистка"
 done
@@ -41,9 +43,15 @@ done
 hdr "1. IOC IP в логах, wtmp/btmp, соединениях, firewall"
 hits=$(
   zgrep -hE "$IOC_RE" /var/log/auth.log* /var/log/secure* 2>/dev/null
-  have journalctl && journalctl -q --no-pager 2>/dev/null | grep -E "$IOC_RE"
+  if have journalctl; then
+    step "journal с $SINCE (на слабом VPS может занять пару минут)"
+    timeout 300 journalctl -q --no-pager --since "$SINCE" -o short-iso 2>/dev/null | grep -E "$IOC_RE"
+    [[ ${PIPESTATUS[0]} -eq 124 ]] && printf '%s[?] journal: таймаут 300с — результат неполный%s\n' "$Y" "$N" >&2
+  fi
   for f in /var/log/wtmp* /var/log/btmp*; do
-    [[ -f $f && $f != *.gz ]] && last -aiF -f "$f" 2>/dev/null | grep -E "$IOC_RE" | sed "s|^|[$f] |"
+    [[ -f $f && $f != *.gz ]] || continue
+    step "$f ($(du -h "$f" | cut -f1))"
+    timeout 180 last -aiF -f "$f" 2>/dev/null | grep -E "$IOC_RE" | sed "s|^|[$f] |"
   done
   ss -tnpH 2>/dev/null | grep -E "$IOC_RE" | sed 's/^/[ss] /'
   have nft && nft list ruleset 2>/dev/null | grep -E "$IOC_RE" | sed 's/^/[nft] /'
@@ -143,6 +151,7 @@ while read -r f; do bad "исполняемый файл во временном
 # ---------------------------------------------------------------------------
 hdr "8. Целостность бинарей из пакетов"
 verify=''
+step "проверка пакетов (1–5 минут)"
 if have dpkg; then
   verify=$(dpkg --verify 2>/dev/null | awk '$2!="c"' | grep -E ' /(usr/)?(s?bin|lib)')
 elif have rpm; then
