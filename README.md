@@ -57,3 +57,17 @@ sudo bash s_toolz.sh --restore /var/backups/2tools-YYYYmmdd-HHMMSS
 ## Требования
 
 Ubuntu 24.04 (на другой ОС скрипт попросит подтверждение), root или sudo, systemd, интерактивный терминал.
+
+## ioc-check.sh — аудит по IOC инцидента AdminVPS (15–16.12.2026)
+
+Отдельный **read-only** скрипт: ничего не меняет. Ищет IP атакующего (`45.128.206.69`, `192.159.101.185`) в auth.log*/journal/wtmp/btmp/соединениях/firewall, чужие и изменённые `authorized_keys`, UID 0, sudoers, изменённые конфиги ssh/pam/cron/systemd, `ld.so.preload`, процессы из удалённых бинарей, исполняемые файлы в /tmp, подмену бинарей (`dpkg --verify`/`rpm -Va`).
+
+Терминал не нужен, поэтому можно через pipe (ссылку закрепляй на commit SHA):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/genaRijoff/s-toolz/<COMMIT_SHA>/ioc-check.sh | sudo bash
+# по всем серверам с локальной машины:
+for h in host1 host2; do ssh root@$h 'bash -s' < ioc-check.sh > "ioc_${h}_$(date +%F_%H%M).log" 2>&1; echo "$h exit=$?"; done
+```
+
+Код выхода: `0` — явных находок нет, `1` — есть `[!]`, `2` — не root. Своя дата отсечки: `SINCE=2026-12-10`.
