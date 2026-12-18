@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ioc-check.sh v0.0.2 — read-only аудит VPS по IOC инцидента AdminVPS (15–16.12.2026).
+# ioc-check.sh v0.0.3 — read-only аудит VPS по IOC инцидента AdminVPS (15–16.12.2026).
 # Ничего не меняет в системе. Только чтение.
 #   Локально:   sudo bash ioc-check.sh
 #   Удалённо:   ssh root@HOST 'bash -s' < ioc-check.sh > "ioc_HOST_$(date +%F_%H%M).log" 2>&1
@@ -85,7 +85,8 @@ while IFS=: read -r user _ _ _ _ home _; do
     seen[$f]=1
     printf '%s [%s] mtime=%s ctime=%s\n' "$f" "$user" \
       "$(stat -c %y "$f" | cut -d. -f1)" "$(stat -c %z "$f" | cut -d. -f1)"
-    ssh-keygen -lf "$f" 2>/dev/null | sed 's/^/    /'
+    keys=$(ssh-keygen -lf "$f" 2>/dev/null)
+    printf '%s\n' "${keys:-(ключей нет)}" | sed 's/^/    /'
     if [[ -n $(find "$f" -newerct "$SINCE" 2>/dev/null) ]]; then
       bad "изменён после $SINCE: $f"
     fi
@@ -143,10 +144,19 @@ ps -eo pid,ppid,user,%cpu,%mem,etime,cmd --sort=-%cpu 2>/dev/null | head -n 15
 # (deleted) бывает и легитимно после apt upgrade без рестарта сервиса
 for p in /proc/[0-9]*; do
   exe=$(readlink "$p/exe" 2>/dev/null) || continue
+  case $exe in /tmp/*|/var/tmp/*|/dev/shm/*)
+    bad "PID ${p#/proc/} запущен из временного каталога: $exe" ;; esac
   [[ $exe == *' (deleted)' ]] && warn "PID ${p#/proc/} работает из удалённого бинаря: $exe ($(tr '\0' ' ' < "$p/cmdline" 2>/dev/null | cut -c1-100))"
 done
-while read -r f; do bad "исполняемый файл во временном каталоге: $f"; done \
-  < <(find /tmp /var/tmp /dev/shm -xdev -type f -perm /111 2>/dev/null)
+# Исполняемые файлы в tmp — эвристика: сборки (dkms, git-исходники) дают шум, поэтому [?] по папкам.
+tmpx=$(find /tmp /var/tmp /dev/shm -xdev -type f -perm /111 -not -path '*/.git/*' 2>/dev/null)
+if [[ -n $tmpx ]]; then
+  warn "исполняемые файлы во временных каталогах (кол-во по папкам):"
+  printf '%s\n' "$tmpx" | awk -F/ '{print "/"$2"/"$3}' | sort | uniq -c | sed 's/^/    /'
+  while IFS= read -r f; do
+    [[ $(head -c4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n') == 7f454c46 ]] && warn "  ELF-бинарь: $f"
+  done <<<"$tmpx"
+fi
 
 # ---------------------------------------------------------------------------
 hdr "8. Целостность бинарей из пакетов"
